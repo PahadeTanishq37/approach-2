@@ -84,8 +84,8 @@ class CaptureThresholds:
     dist_min_m: float = field(default_factory=lambda: FullBodyConfig().capture_dist_min_m)
     dist_max_m: float = field(default_factory=lambda: FullBodyConfig().capture_dist_max_m)
 
-    # NEW/UNTESTED: Require head (top border) and feet (bottom border) to remain unclipped
-    require_head_feet: bool = True
+    # Require head (top border) and feet (bottom border) strict margin check (disabled by default for smooth human capture)
+    require_head_feet: bool = False
 
     # NEW/UNTESTED: Maximum allowable fraction of body pixels touching image borders
     max_border_clip_frac: float = 0.02
@@ -368,7 +368,7 @@ def default_quality_fn(
         reasons.append(
             f"Object clipped by image border ({mean_border_clip * 100:.2f}% border clipping)"
         )
-    elif mean_border_clip > th.max_border_clip_frac:
+    elif th.require_head_feet and mean_border_clip > th.max_border_clip_frac:
         reasons.append(
             f"Border clipping fraction {mean_border_clip:.3f} exceeds limit {th.max_border_clip_frac:.3f}"
         )
@@ -480,6 +480,8 @@ class CaptureController:
         self._latest_head_margin_pct: Optional[float] = None
         self._latest_sole_margin_pct: Optional[float] = None
         self._latest_clip_pct: Optional[float] = None
+        self._last_status_message: Optional[str] = None
+        self._last_status_ok: Optional[bool] = None
 
     def send_command(self, cmd: str) -> None:
         """Inject an operator command into the controller queue."""
@@ -630,6 +632,13 @@ class CaptureController:
         d_m = depth.astype(np.float32) * (self.camera.depth_scale if self.camera.depth_units == "sensor_units" else 1.0)
 
         fg_mask = subject_mask(d_m, self.bg_depth, self.cfg, allow_missing=self.thresholds.allow_missing_background)
+        # If there are substantial foreground pixels inside the capture distance zone,
+        # focus on the subject in the zone so far walls/sofas don't hijack the bbox/distance.
+        zone_mask = fg_mask & (d_m >= self.thresholds.dist_min_m) & (d_m <= self.thresholds.dist_max_m)
+        min_zone_px = 100 if (self.thresholds.subject_type == "object") else 1500
+        if int(np.count_nonzero(zone_mask)) >= min_zone_px:
+            fg_mask = zone_mask
+
         ys, xs = np.nonzero(fg_mask)
         fg_count = len(ys)
         self._latest_fg_mask = fg_mask
@@ -695,17 +704,18 @@ class CaptureController:
             side_clip_pct = float(side_clip_px) / float(fg_count) * 100.0
             self._latest_clip_pct = side_clip_pct
 
-            if bbox_h_pct < 60.0:
-                reasons.append(f"Bbox height too small ({bbox_h_pct:.1f}% < 60.0%)")
+            if self.thresholds.require_head_feet:
+                if bbox_h_pct < 60.0:
+                    reasons.append(f"Bbox height too small ({bbox_h_pct:.1f}% < 60.0%)")
 
-            if self.thresholds.require_head_feet and head_margin_pct < 4.0:
-                reasons.append(f"Head margin too small ({head_margin_pct:.1f}% < 4.0%)")
+                if head_margin_pct < 4.0:
+                    reasons.append(f"Head margin too small ({head_margin_pct:.1f}% < 4.0%)")
 
-            if self.thresholds.require_head_feet and sole_margin_pct < 4.0:
-                reasons.append(f"Sole margin too small ({sole_margin_pct:.1f}% < 4.0%)")
+                if sole_margin_pct < 4.0:
+                    reasons.append(f"Sole margin too small ({sole_margin_pct:.1f}% < 4.0%)")
 
-            if side_clip_px > 0:
-                reasons.append(f"Side/top border clipped ({side_clip_px} px)")
+                if side_clip_px > 0:
+                    reasons.append(f"Side/top border clipped ({side_clip_px} px)")
 
         if reasons:
             self._latest_rejection_reason = "; ".join(reasons)
@@ -745,6 +755,13 @@ class CaptureController:
         d_m = depth.astype(np.float32) * (self.camera.depth_scale if self.camera.depth_units == "sensor_units" else 1.0)
 
         fg_mask = subject_mask(d_m, self.bg_depth, self.cfg, allow_missing=self.thresholds.allow_missing_background)
+        # If there are substantial foreground pixels inside the capture distance zone,
+        # focus on the subject in the zone so far walls/sofas don't hijack the bbox/distance.
+        zone_mask = fg_mask & (d_m >= self.thresholds.dist_min_m) & (d_m <= self.thresholds.dist_max_m)
+        min_zone_px = 100 if (self.thresholds.subject_type == "object") else 1500
+        if int(np.count_nonzero(zone_mask)) >= min_zone_px:
+            fg_mask = zone_mask
+
         ys, xs = np.nonzero(fg_mask)
         self._latest_fg_mask = fg_mask
         self._latest_fg_count = len(ys)
@@ -784,11 +801,16 @@ class CaptureController:
             self._latest_motion_mm = float(disp_mm)
 
             if disp_mm < self.thresholds.motion_limit_mm:
+                self._latest_rejection_reason = None
                 self._burst_colors.clear()
                 self._burst_depths.clear()
                 self._burst_filtered = None
                 self._burst_timestamps.clear()
                 self._transition(ControllerState.CAPTURE_BURST, now)
+            else:
+                self._latest_rejection_reason = (
+                    f"Too much motion ({disp_mm:.1f} mm > {self.thresholds.motion_limit_mm:.1f} mm) - Hold still"
+                )
 
     def _step_capture_burst(
         self,
@@ -798,6 +820,8 @@ class CaptureController:
         filtered: Optional[np.ndarray],
         ts: float,
     ) -> None:
+        self._latest_rejection_reason = None
+        self._last_status_message = None
         if color is not None and depth is not None:
             self._burst_colors.append(color)
             self._burst_depths.append(depth)
@@ -852,6 +876,11 @@ class CaptureController:
                 self.writer.write_landmarks(handle, self._latest_eval_landmarks)
 
             self.writer.finish_attempt(handle, accepted=True, reason="Quality check passed", sway_mm=sway_val)
+            self._latest_rejection_reason = None
+            self._last_status_message = (
+                f"DONE! Stop {self.current_stop + 1}/{self.n_stops} CAPTURED ({n_saved} frames) - TURN NOW!"
+            )
+            self._last_status_ok = True
             print(f"Stop {self.current_stop} accepted: {n_saved} frames saved, sway {sway_val:.1f} mm, foreground {fg_px} px")
             self._transition(ControllerState.ACCEPT, now)
         else:
@@ -868,6 +897,10 @@ class CaptureController:
 
             fail_reasons = "; ".join(self._latest_eval_report.get("reasons", ["Quality check failed"]))
             self._latest_rejection_reason = fail_reasons
+            self._last_status_message = (
+                f"NOT CAPTURED (Stop {self.current_stop + 1} Retake {self.current_retake + 1}/{self.thresholds.max_retakes})"
+            )
+            self._last_status_ok = False
             self.writer.finish_attempt(handle, accepted=False, reason=fail_reasons, sway_mm=sway_val)
             print(f"Stop {self.current_stop} retake: {n_saved} frames saved, sway {sway_val:.1f} mm, foreground {fg_px} px")
             self._transition(ControllerState.RETAKE, now)

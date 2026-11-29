@@ -680,6 +680,42 @@ def test_preview_colorizer_preserves_raw_capture_bytes(monkeypatch, tmp_path):
     assert filters.get("decimation") is False
 
 
+def test_capture_auto_verify_and_reconstruct(tmp_path: Path):
+    """Verify capture --auto runs verify-session and 3D reconstruction automatically after capture."""
+    from realsense_measure.fullbody.cli import main
+
+    bg_dir = tmp_path / "bg_auto"
+    assert main([
+        "capture-background",
+        "--out", str(bg_dir),
+        "--burst-frames", "2",
+        "--fake",
+    ]) == 0
+
+    cap_dir = tmp_path / "cap_auto"
+    scan_dir = tmp_path / "scan_auto"
+    rc = main([
+        "capture",
+        "--out", str(cap_dir),
+        "--subject-id", "SUBJ_01",
+        "--stops", "8",
+        "--burst-frames", "3",
+        "--fake",
+        "--headless",
+        "--background", str(bg_dir),
+        "--turn-prompt-timeout", "0.05",
+        "--hold-still-s", "0.05",
+        "--no-beep",
+        "--auto",
+        "--scan-out", str(scan_dir),
+        "--voxel", "0.01",
+    ])
+    assert rc == 0
+    assert (cap_dir / "meta.json").exists()
+    assert (scan_dir / "fused_mesh.ply").exists()
+    assert (scan_dir / "rigid_report.json").exists()
+
+
 
 
 

@@ -151,22 +151,6 @@ def render_frame(
     instr_x = max(w + 5, comp_w - txt_w - 15)
     cv2.putText(composite, instr_text, (instr_x, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
 
-    # Per-stop on-screen prompt: "hold still" countdown (2.0s) or turn prompt (45 deg)
-    if state == "WAIT_STILL":
-        still_cur = int(state_snapshot.get("stillness_frames_current", 0))
-        still_tgt = int(state_snapshot.get("stillness_frames_target", 60))
-        rem_frames = max(0, still_tgt - still_cur)
-        rem_s = rem_frames / 30.0
-        countdown_text = f"HOLD STILL: {rem_s:.1f}s ({still_cur}/{still_tgt})"
-        (cd_w, cd_h), _ = cv2.getTextSize(countdown_text, cv2.FONT_HERSHEY_SIMPLEX, 0.75, 2)
-        cd_x = max(20, (comp_w - cd_w) // 2)
-        cv2.putText(composite, countdown_text, (cd_x, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 165, 255), 2)
-    elif state == "TURN_PROMPT":
-        turn_prompt_text = f"Stop {stop_idx + 1}/{n_stops}: turn to tick {stop_idx + 1} ({target_angle:.0f} deg) [Press SPACE or wait]"
-        (tp_w, tp_h), _ = cv2.getTextSize(turn_prompt_text, cv2.FONT_HERSHEY_SIMPLEX, 0.70, 2)
-        tp_x = max(20, (comp_w - tp_w) // 2)
-        cv2.putText(composite, turn_prompt_text, (tp_x, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.70, (0, 255, 255), 2)
-
     # Active orientation indicator (e.g. Orientation: PORTRAIT CCW or LANDSCAPE)
     orient = str(state_snapshot.get("orientation", "")).strip().lower()
     if orient in ("cw", "ccw"):
@@ -230,19 +214,86 @@ def render_frame(
     x_off += 140
 
     # Motion mm (<= 10.0 mm)
+    motion_lim = float(state_snapshot.get("motion_limit_mm", 10.0))
     if motion_mm is not None:
-        m_color = (0, 255, 0) if motion_mm <= 10.0 else (0, 0, 255)
+        m_color = (0, 255, 0) if motion_mm <= motion_lim else (0, 0, 255)
         m_str = f"Motion: {motion_mm:.1f}mm"
     else:
         m_color = (180, 180, 180)
         m_str = "Motion: --"
     cv2.putText(composite, m_str, (x_off, hud_y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, m_color, 2)
 
-    # 4. Last rejection reason
+    # 3b. Prominent human-friendly action banner (countdowns, hold-still, capturing)
+    pose_name = str(state_snapshot.get("pose", "A-pose")).upper()
+    dir_word = "RIGHT" if turn_dir == "cw" else "LEFT"
+    prompt_text = ""
+    prompt_color = (255, 255, 255)
+
+    if state == "WAIT_FOR_SUBJECT":
+        prompt_text = f"STEP INTO FRAME (1.70m - 2.40m) - Full body head-to-feet visible"
+        prompt_color = (0, 220, 255)
+    elif state == "POSITION_CHECK":
+        prompt_text = f"STAND IN ZONE ({d_min:.2f}m - {d_max:.2f}m) TO START CAPTURE"
+        prompt_color = (0, 220, 255)
+    elif state == "TURN_PROMPT":
+        rem_tp = state_snapshot.get("turn_prompt_remaining_s")
+        tp_total = float(state_snapshot.get("turn_prompt_timeout_s", 10.0))
+        tp_s = float(rem_tp) if rem_tp is not None else tp_total
+        if turntable:
+            prompt_text = f"ROTATE TURNTABLE TO {target_angle:.0f} deg - {tp_s:.1f}s  [SPACE to start]"
+        elif stop_idx == 0:
+            prompt_text = f"GET INTO {pose_name} (Stop 1/{n_stops}, {target_angle:.0f} deg) - {tp_s:.1f}s  [SPACE to start]"
+        else:
+            prompt_text = f"TURN {step_deg:.0f} deg {dir_word} TO STOP {stop_idx + 1}/{n_stops} ({target_angle:.0f} deg) - {tp_s:.1f}s  [SPACE]"
+        prompt_color = (0, 255, 255)
+    elif state == "WAIT_STILL":
+        still_cur = int(state_snapshot.get("stillness_frames_current", 0))
+        still_tgt = int(state_snapshot.get("stillness_frames_target", 60))
+        rem_frames = max(0, still_tgt - still_cur)
+        rem_s = rem_frames / 30.0
+        if still_cur < still_tgt:
+            prompt_text = f"HOLD STILL FOR {still_tgt / 30.0:.1f}s: {rem_s:.1f}s left ({still_cur}/{still_tgt})"
+            prompt_color = (0, 180, 255)
+        elif motion_mm is not None and motion_mm >= motion_lim:
+            prompt_text = f"HOLD STILL! Sway {motion_mm:.1f}mm > {motion_lim:.0f}mm - Stay steady"
+            prompt_color = (0, 80, 255)
+        else:
+            prompt_text = "HOLD STILL - Starting capture..."
+            prompt_color = (0, 255, 0)
+    elif state == "CAPTURE_BURST":
+        b_cur = int(state_snapshot.get("burst_frames_current", 0))
+        b_tgt = int(state_snapshot.get("burst_frames_target", 60))
+        prompt_text = f"CAPTURING FRAMES: {b_cur}/{b_tgt} - KEEP HOLDING STILL!"
+        prompt_color = (0, 255, 255)
+
+    if prompt_text:
+        p_y0, p_y1 = hud_y + 12, hud_y + 52
+        p_overlay = composite.copy()
+        cv2.rectangle(p_overlay, (15, p_y0), (comp_w - 15, p_y1), (15, 15, 15), -1)
+        cv2.addWeighted(p_overlay, 0.78, composite, 0.22, 0, composite)
+        (pt_w, _), _ = cv2.getTextSize(prompt_text, cv2.FONT_HERSHEY_SIMPLEX, 0.75, 2)
+        pt_x = max(25, (comp_w - pt_w) // 2)
+        cv2.putText(composite, prompt_text, (pt_x, p_y0 + 29), cv2.FONT_HERSHEY_SIMPLEX, 0.75, prompt_color, 2)
+
+    # 4. Last capture status ("DONE! ... - TURN NOW!" or "NOT CAPTURED") & rejection reason
+    status_msg = state_snapshot.get("last_status_message")
+    status_ok = state_snapshot.get("last_status_ok")
+    if status_msg:
+        st_color = (0, 255, 0) if status_ok else (0, 0, 255)
+        cv2.putText(
+            composite,
+            str(status_msg),
+            (20, h - 80),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            st_color,
+            2,
+        )
+
     if rejection_reason:
         cv2.putText(
             composite,
-            f"REJECTED: {rejection_reason}",
+            f"NOTE: {rejection_reason}",
             (20, h - 55),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.55,
@@ -270,7 +321,7 @@ def render_frame(
 
 def run_ui_loop(
     controller: Any,
-    window_name: str = "Full-Body 8-Stop Turntable Capture",
+    window_name: str = "Full-Body 8-Stop Capture",
     headless: bool = False,
     max_steps: Optional[int] = None,
 ) -> None:
@@ -317,14 +368,22 @@ def run_ui_loop(
 
             if not headless:
                 # Build snapshot from controller
+                tp_timeout = float(getattr(controller.thresholds, "turn_prompt_timeout_s", 10.0))
+                tp_rem = max(0.0, tp_timeout - (now - float(getattr(controller, "_state_entry_time", now))))
                 snapshot = {
                     "state": controller.state.value if hasattr(controller.state, "value") else str(controller.state),
                     "stop_index": getattr(controller, "current_stop", 0),
                     "n_stops": getattr(controller, "n_stops", 8),
                     "turn_direction": getattr(controller.writer, "turn_direction", "cw"),
                     "turntable": getattr(controller, "turntable", False),
+                    "pose": getattr(getattr(controller, "writer", None), "pose", "A-pose"),
                     "stillness_frames_current": len(getattr(controller, "_stillness_window", [])),
                     "stillness_frames_target": getattr(controller.thresholds, "stillness_frames", 60),
+                    "turn_prompt_remaining_s": tp_rem,
+                    "turn_prompt_timeout_s": tp_timeout,
+                    "burst_frames_current": len(getattr(controller, "_burst_depths", [])),
+                    "burst_frames_target": getattr(controller.thresholds, "burst_frames", 60),
+                    "motion_limit_mm": getattr(controller.thresholds, "motion_limit_mm", 10.0),
                     "orientation": getattr(controller, "portrait_rotation", getattr(getattr(controller, "writer", None), "camera_portrait_rotation", "none")),
                     "current_retake": getattr(controller, "current_retake", 0),
                     "distance_m": getattr(controller, "_latest_distance_m", None),
@@ -339,6 +398,8 @@ def run_ui_loop(
                     "bbox": getattr(controller, "_latest_bbox", None),
                     "burst_progress": len(getattr(controller, "_burst_depths", [])) / max(1, controller.thresholds.burst_frames),
                     "last_rejection_reason": getattr(controller, "_latest_rejection_reason", None),
+                    "last_status_message": getattr(controller, "_last_status_message", None),
+                    "last_status_ok": getattr(controller, "_last_status_ok", None),
                 }
 
                 # Get latest frame for display if available

@@ -200,6 +200,7 @@ def test_subject_at_1m_fails_on_distance():
         )
         thresholds = CaptureThresholds(
             position_check_timeout_s=0.2,
+            require_head_feet=True,
         )
         controller = CaptureController(
             camera=cam,
@@ -237,6 +238,7 @@ def test_subject_feet_touching_bottom_fails_on_sole_margin():
         )
         thresholds = CaptureThresholds(
             position_check_timeout_s=0.2,
+            require_head_feet=True,
         )
         controller = CaptureController(
             camera=cam,

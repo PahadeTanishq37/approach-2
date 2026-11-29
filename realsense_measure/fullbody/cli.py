@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--headless", action="store_true", help="Run without opening GUI preview window.")
     p_cap.add_argument("--dist-min", type=float, default=1.70, help="Minimum subject distance in metres (default: 1.70).")
     p_cap.add_argument("--dist-max", type=float, default=2.40, help="Maximum subject distance in metres (default: 2.40).")
-    p_cap.add_argument("--no-head-feet-check", action="store_true", help="Disable strict head and feet unclipped check.")
+    p_cap.add_argument("--head-feet-check", action="store_true", help="Enable strict head/feet margin and border clipping check during position check.")
     p_cap.add_argument("--turn-prompt-timeout", type=float, default=10.0, help="Turn prompt timeout in seconds (default: 10.0).")
     p_cap.add_argument("--hold-still-s", type=float, default=2.0, help="Hold-still countdown duration in seconds (default: 2.0).")
     p_cap.add_argument("--motion-limit", type=float, default=10.0, help="Subject motion limit in mm (default: 10.0).")
@@ -71,6 +71,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--subject-type", type=str, choices=["person", "object"], default="person", help="Subject type: 'person' or 'object' (default: 'person').")
     p_cap.add_argument("--object-diameter-mm", type=float, default=None, help="Object diameter in mm for rigid object mode.")
     p_cap.add_argument("--no-beep", action="store_true", help="Disable audio cue beeps.")
+    p_cap.add_argument("--scan-out", type=str, default=None, help="Output directory for automatic 3D reconstruction (default: scan_output/<subject-id>).")
+    p_cap.add_argument("--voxel", type=float, default=0.004, help="TSDF voxel length in metres for automatic reconstruction (default: 0.004).")
+    p_cap.add_argument("--auto", action=argparse.BooleanOptionalAction, default=None, help="Automatically run verify-session and 3D reconstruction after capture (default: ON for real camera, OFF for --fake).")
 
     # 2. check-camera (Stage 27 hardware sanity check snapshot)
     p_chk = subparsers.add_parser("check-camera", help="Verify RealSense orientation, FOV, and depth sanity (no session).")
@@ -168,6 +171,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_calib.add_argument("--scan", type=str, required=True, help="Directory containing fused_mesh.ply or path to PLY file.")
     p_calib.add_argument("--tape-mm", type=float, default=None, help="Known ground-truth tape diameter in mm.")
+
+    # 14. smooth-scan (Head-style advisory capture + multiway + loop-closure + TSDF)
+    p_smooth = subparsers.add_parser(
+        "smooth-scan",
+        help="Head-style smooth full-body capture (advisory HUD) + multiway pose-graph + loop closure + TSDF fusion.",
+    )
+    p_smooth.add_argument("--subject-id", type=str, default="SUBJ_01", help="Subject ID (default: SUBJ_01).")
+    p_smooth.add_argument("--save-raw", type=str, default=None, help="Directory to save raw captured frames (default: raw_captures/smooth_<subject-id>).")
+    p_smooth.add_argument("--out", type=str, default=None, help="Output directory for 3D mesh (default: scan_output/smooth_<subject-id>).")
+    p_smooth.add_argument("--replay", type=str, default=None, help="Optional existing smooth_scan_v1 directory to reconstruct without capturing.")
+    p_smooth.add_argument("--frames", type=int, default=8, help="Target number of angles/frames to capture (default: 8).")
+    p_smooth.add_argument("--auto-interval", type=float, default=None, help="Optional seconds between automatic frame grabs (e.g. 1.5). If omitted, press SPACE at each angle.")
+    p_smooth.add_argument("--turn", type=str, choices=["cw", "ccw"], default="cw", help="Turn direction (default: cw).")
+    p_smooth.add_argument("--dist-min", type=float, default=1.20, help="Advisory/crop minimum distance in metres (default: 1.20).")
+    p_smooth.add_argument("--dist-max", type=float, default=2.60, help="Advisory/crop maximum distance in metres (default: 2.60).")
+    p_smooth.add_argument("--cam-height-m", type=float, default=0.85, help="Camera height in metres (default: 0.85).")
+    p_smooth.add_argument("--resolution", type=str, choices=["1280x720", "848x480"], default="1280x720", help="Camera resolution (default: 1280x720).")
+    p_smooth.add_argument("--portrait", type=str, choices=["cw", "ccw", "none"], default="none", help="Camera rotation (default: none).")
+    p_smooth.add_argument("--background", type=str, default="raw_captures/background", help="Optional background directory.")
+    p_smooth.add_argument("--voxel", type=float, default=0.006, help="TSDF voxel length in metres (default: 0.006).")
+    p_smooth.add_argument("--multiway", action=argparse.BooleanOptionalAction, default=True, help="Use multiway pose-graph global registration (default: True).")
+    p_smooth.add_argument("--loop-closure", action=argparse.BooleanOptionalAction, default=True, help="Add loop-closure edges in pose graph (default: True).")
+    p_smooth.add_argument("--no-viz", action="store_true", help="Do not open 3D mesh viewer after reconstruction.")
+    p_smooth.add_argument("--fake", action="store_true", help="Use FakeCamera for testing.")
+    p_smooth.add_argument("--headless", action="store_true", help="Run without OpenCV preview window.")
 
     return parser
 
@@ -454,7 +482,7 @@ def _run_capture(args: argparse.Namespace) -> int:
             max_retakes=getattr(args, "max_retakes", 3),
             dist_min_m=getattr(args, "dist_min", 1.70),
             dist_max_m=getattr(args, "dist_max", 2.40),
-            require_head_feet=not getattr(args, "no_head_feet_check", False),
+            require_head_feet=bool(getattr(args, "head_feet_check", False)),
             turn_prompt_timeout_s=getattr(args, "turn_prompt_timeout", 10.0),
             burst_timeout_s=8.0,
             subject_type=getattr(args, "subject_type", "person"),
@@ -531,6 +559,42 @@ def _run_capture(args: argparse.Namespace) -> int:
     if controller is not None and controller.state == ControllerState.DONE:
         print(f"Capture session successfully finalized at: {out_dir}")
         print(f"Accepted all {args.stops} stops.")
+
+        auto_flag = getattr(args, "auto", None)
+        auto_run = (not getattr(args, "fake", False)) if auto_flag is None else bool(auto_flag)
+        if auto_run:
+            print("\n" + "=" * 60)
+            print("AUTOMATIC STEP 1/2: VERIFYING CAPTURE SESSION")
+            print("=" * 60)
+            from realsense_measure.fullbody.verify_session import verify_session
+            verify_rc = verify_session(out_dir)
+            if verify_rc != 0:
+                print(
+                    f"\nSession verification failed (exit code {verify_rc}). Skipping automatic 3D reconstruction.",
+                    file=sys.stderr,
+                )
+                return verify_rc
+
+            scan_out = Path(args.scan_out) if getattr(args, "scan_out", None) else Path("scan_output") / subject_id
+            bg_for_recon = bg_dir if (bg_dir.exists() and (bg_dir / "background_depth.npy").exists()) else None
+
+            print("\n" + "=" * 60)
+            print("AUTOMATIC STEP 2/2: RECONSTRUCTING 3D BODY MESH")
+            print("=" * 60)
+            from realsense_measure.fullbody.rigid_baseline import run_rigid_baseline
+            run_rigid_baseline(
+                capture_dir=out_dir,
+                out_dir=scan_out,
+                bg_dir=bg_for_recon,
+                voxel_size_m=float(getattr(args, "voxel", 0.004)),
+            )
+            print("\n" + "=" * 60)
+            print("3D BODY RECONSTRUCTION COMPLETE")
+            print("=" * 60)
+            print(f"Fused Mesh:  {scan_out / 'fused_mesh.ply'}")
+            print(f"Report JSON: {scan_out / 'rigid_report.json'}")
+            print("=" * 60 + "\n")
+
         return 0
     else:
         print(f"Session unfinalized at {out_dir}. Accepted stops: {accepted_stops} of {args.stops}.")
@@ -1452,6 +1516,52 @@ def main(argv: Optional[List[str]] = None) -> int:
             tape_diameter_mm=getattr(args, "tape_mm", None),
         )
         print_calib_summary(rep)
+        return 0
+
+    elif args.subcommand == "smooth-scan":
+        from realsense_measure.fullbody.smooth_scan import reconstruct_smooth_session, run_smooth_capture
+        from realsense_measure.fullbody.session_format import validate_anonymous_subject_id
+
+        try:
+            subj = validate_anonymous_subject_id(args.subject_id)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        bg_d = Path(args.background) if getattr(args, "background", None) else None
+        out_d = Path(args.out) if getattr(args, "out", None) else Path("scan_output") / f"smooth_{subj}"
+
+        if getattr(args, "replay", None):
+            cap_d = Path(args.replay)
+        else:
+            raw_d = Path(args.save_raw) if getattr(args, "save_raw", None) else Path("raw_captures") / f"smooth_{subj}"
+            cap_d = run_smooth_capture(
+                save_raw_dir=raw_d,
+                subject_id=subj,
+                target_frames=int(args.frames),
+                auto_interval_s=args.auto_interval,
+                dist_min_m=float(args.dist_min),
+                dist_max_m=float(args.dist_max),
+                portrait=args.portrait,
+                resolution=args.resolution,
+                bg_dir=bg_d,
+                cam_height_m=float(args.cam_height_m),
+                turn_direction=args.turn,
+                fake=bool(args.fake),
+                headless=bool(args.headless),
+            )
+            if cap_d is None:
+                return 1
+
+        reconstruct_smooth_session(
+            capture_dir=cap_d,
+            out_dir=out_d,
+            bg_dir=bg_d,
+            voxel_size_m=float(args.voxel),
+            loop_closure=bool(args.loop_closure),
+            multiway=bool(args.multiway),
+            no_viz=bool(args.no_viz),
+        )
         return 0
 
     return 0

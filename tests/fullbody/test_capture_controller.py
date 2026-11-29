@@ -175,6 +175,7 @@ def test_head_clipped_rejected_with_reason_mentioning_head():
             max_retakes=1,
             turn_prompt_timeout_s=0.1,
             position_check_timeout_s=0.2,
+            require_head_feet=True,
         )
 
         bg_depth = np.full((cam.height, cam.width), 3.0, dtype=np.float32)
