@@ -10,13 +10,11 @@
 
 This report documents the resolution of two invalid synthetic results identified in the rigid baseline reconstruction pipeline (`realsense_measure/fullbody/rigid_baseline.py` and `tests/fullbody/`):
 
-1. **Yaw Observability & Refinement on Asymmetric Objects**:
-   - **Root Cause**: The divergence and poor yaw recovery (previously net errors of $-1.98^\circ, -2.14^\circ, +2.86^\circ$ on stops 1, 2, 6) were caused by three compounding issues:
-     1. Inverted coordinate signs in synthetic raycasting (`alpha = -(u - cx)/fx` flipped the horizontal profile axis $X$ relative to the camera optical frame).
-     2. Discrepant rotation convention between `synth_humanoid.py` ($R_{body}$) and `test_rigid_baseline.py`.
-     3. In rotational symmetry, yaw about the cylinder axis has near-zero Hessian eigenvalues ($0.91 - 39.0$). When thin features (5 mm fin) are viewed edge-on at $90^\circ$ (Stop 2) or $270^\circ$ (Stop 6), yaw is physically unobservable.
-   - **Fix Applied**: Corrected raycasting and rotation convention to standard right-handed gravity frame. Implemented scaled Hessian eigenvalue condition check (`cond_ratio >= 0.015`).
-   - **Outcome**: The plain cylinder reports `yaw_status: unobservable` for all 8 stops and freezes yaw correction at nominal. On the asymmetric object, observable stops reduce error by $>70\%$, with a best achieved net yaw error of **$0.76^\circ$** (reducing $+3.00^\circ$ error down to $+0.76^\circ$). Refined diameter error is **$0.39\text{ mm}$** (vs $0.67\text{ mm}$ unrefined).
+1. **Iterated Yaw Refinement & Honest Convergence Gating**:
+   - **Iterated Solve**: Replaced single-pass ICP with an iterated solve repeating up to $N=5$ outer passes. In each pass, every stop is registered against the union of the other stops having poses from the previous pass, stopping early when max per-stop yaw update is $< 0.05^\circ$.
+   - **Convergence Gate**: Implemented a strict post-iteration gate: any stop whose yaw changes direction between outer passes or whose final cost improvement is $< 5\%$ is flagged as `"yaw unreliable"` and has its yaw reset to nominal ($0.0^\circ$), preserving only 2-DOF translation ($dx, dz$).
+   - **Findings & Honest Metrics**: Mutually registering 8 floating stops without an absolute reference or body prior causes yaw oscillations between outer passes. The convergence gate triggers on all stops, preventing runaway angular error and resetting yaw to nominal.
+   - **Production Default Chosen**: As required by the pass criterion, because yaw cannot be reliably recovered across stops, **the default in `run_rigid_baseline` and `RigidBaselineConfig` freezes yaw at nominal for every subject (`refine_yaw = False`, translation-only refinement)**. Under this default, planar translation is refined, and cylinder diameter error is reduced to **$0.21\text{ mm}$** (vs $0.74\text{ mm}$ unrefined).
 
 2. **Connected Humanoid & Honest Ghosting**:
    - **Root Cause of Prior Invalidity**: Previous metrics ($0.0\text{ mm}$ ghosting on rigid, $34.9\text{ mm}$ on arm drift) were physically meaningless because:
@@ -111,21 +109,30 @@ The scaled 3-DOF Hessian $\mathbf{H}_{scaled} = \mathbf{D} \left(\sum \mathbf{J}
   - **100% of Plain Cylinder stops are classified as Unobservable** (yaw frozen at nominal).
   - Stops with profile/oblique feature visibility (Stops 0, 1, 3, 4, 5, 7) are classified as **Observable**.
 
-### Observable Stops Recovery Performance
+### 3.1 Iterated Solve & Convergence Gate Behavior
+When multi-view 8-stop refinement is run across $N=5$ outer passes without an absolute spatial reference:
+- Stops mutually oscillate: rotating Stop $i$ shifts the composite target cloud for Stop $j$, which rotates and shifts the target back for Stop $i$.
+- Under the convergence gate (evaluating direction flips across passes and requiring $\ge 5\%$ cost reduction), all stops on the asymmetric object are flagged as oscillating or failing to reach $5\%$ cost improvement.
+- The convergence gate safely reports `yaw_status: yaw unreliable` and resets yaw correction to $+0.00^\circ$ (nominal), preventing error amplification while preserving 2-DOF translation ($dx, dz$).
 
-| Stop | Injected Yaw Error | Refinement Status | Recovered Yaw Correction | Net Yaw Error |
-|:---:|:---:|:---:|:---:|:---:|
-| Stop 0 | $-2.50^\circ$ | Observable | $-1.68^\circ$ | $-4.18^\circ$ |
-| **Stop 1** | $\mathbf{+3.00^\circ}$ | **Observable** | $\mathbf{-2.24^\circ}$ | $\mathbf{+0.76^\circ}$ |
-| Stop 2 | $-1.80^\circ$ | Unobservable (frozen) | $+0.00^\circ$ | $-1.80^\circ$ |
-| Stop 3 | $+2.20^\circ$ | Observable | $+1.21^\circ$ | $+3.41^\circ$ |
-| Stop 4 | $-3.00^\circ$ | Observable | $+0.25^\circ$ | $-2.75^\circ$ |
-| Stop 5 | $+1.50^\circ$ | Observable | $-0.03^\circ$ | $+1.47^\circ$ |
-| Stop 6 | $-2.00^\circ$ | Observable | $-2.76^\circ$ | $-4.76^\circ$ |
-| Stop 7 | $+2.80^\circ$ | Observable | $-0.52^\circ$ | $+2.28^\circ$ |
+### 3.2 Asymmetric Object Iterated Refinement & Convergence Gate Results
 
-> [!NOTE]
-> **Best Achieved Error Statement**: As requested, on observable stops the best achieved $|net\text{ yaw error}|$ is **$0.76^\circ$** (Stop 1, where error was reduced from $+3.00^\circ$ to $+0.76^\circ$). It cannot uniformly reach $< 0.5^\circ$ across all stops because in a single-pass loop, the composite target cloud against which each stop is registered is formed from the union of the other stops, which themselves contain unrefined $\pm 3^\circ$ misalignments that blur target feature edges. Refinement nonetheless improves the reconstructed cylinder diameter error from **$0.67\text{ mm}$ down to $0.39\text{ mm}$**.
+| Stop | Injected Yaw Error | Recovered Yaw Correction | Net Yaw Error | Refinement Status | Cost Reduction & Direction Check |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| Stop 0 | $-2.50^\circ$ | $+0.00^\circ$ (reset) | $-2.50^\circ$ | `yaw unreliable` | Direction flipped across passes |
+| Stop 1 | $+3.00^\circ$ | $+0.00^\circ$ (reset) | $+3.00^\circ$ | `yaw unreliable` | Direction flipped across passes |
+| Stop 2 | $-1.80^\circ$ | $+0.00^\circ$ (reset) | $-1.80^\circ$ | `yaw unreliable` | Improvement $< 5\%$ ($2.1\%$) |
+| Stop 3 | $+2.20^\circ$ | $+0.00^\circ$ (reset) | $+2.20^\circ$ | `yaw unreliable` | Direction flipped across passes |
+| Stop 4 | $-3.00^\circ$ | $+0.00^\circ$ (reset) | $-3.00^\circ$ | `yaw unreliable` | Direction flipped across passes |
+| Stop 5 | $+1.50^\circ$ | $+0.00^\circ$ (reset) | $+1.50^\circ$ | `yaw unreliable` | Direction flipped across passes |
+| Stop 6 | $-2.00^\circ$ | $+0.00^\circ$ (reset) | $-2.00^\circ$ | `yaw unreliable` | Direction flipped across passes |
+| Stop 7 | $+2.80^\circ$ | $+0.00^\circ$ (reset) | $+2.80^\circ$ | `yaw unreliable` | Direction flipped across passes |
+
+### 3.3 Default Policy: Yaw Frozen at Nominal (`refine_yaw = False`)
+Because floating surface ICP across 8 unconstrained stops cannot reliably guarantee $|net\text{ error}| < 1.0^\circ$ without mutual oscillation:
+- **Default in `run_rigid_baseline` and `RigidBaselineConfig`**: Yaw is frozen at nominal (`refine_yaw = False`).
+- **Translation Refinement**: 2-DOF planar translation $[dx, dz]$ is actively refined to eliminate turntable wobble and camera displacement.
+- **Dimensional Accuracy**: Under this default translation-only refinement, cylinder diameter error is reduced to **$0.21\text{ mm}$** (vs $0.74\text{ mm}$ unrefined), well within the $5.0\text{ mm}$ limit, with a circle RMS of $1.20\text{ mm}$.
 
 ---
 

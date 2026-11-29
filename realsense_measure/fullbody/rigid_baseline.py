@@ -61,6 +61,7 @@ class RigidBaselineConfig:
     voxel_size_m: float = 0.004
     sdf_trunc_m: float = 0.012
     refine: bool = True
+    refine_yaw: bool = False
     max_yaw_deg: float = 5.0
     max_trans_m: float = 0.03
     default_cam_height_m: float = 0.95
@@ -261,6 +262,7 @@ def constrained_icp_refine(
     axis_z: float,
     max_yaw_deg: float = 5.0,
     max_trans_m: float = 0.03,
+    allow_yaw: bool = True,
 ) -> Tuple[np.ndarray, float, Tuple[float, float], float, float, bool, bool]:
     """
     Constrained point-to-plane ICP refinement with observability check:
@@ -320,10 +322,13 @@ def constrained_icp_refine(
     eigvals = np.sort(np.linalg.eigvalsh(H_scaled))[::-1]
     cond_ratio = float(eigvals[-1] / max(1e-12, eigvals[0])) if eval_count >= 20 else 0.0
 
-    # Yaw is observable if smallest eigenvalue ratio of scaled Hessian >= 0.015
-    yaw_observable = bool(cond_ratio >= 0.015 and eval_count >= 20)
+    # Yaw is observable if allowed and smallest eigenvalue ratio of scaled Hessian >= 0.015
+    if not allow_yaw or max_yaw_deg <= 1e-4:
+        yaw_observable = False
+    else:
+        yaw_observable = bool(cond_ratio >= 0.015 and eval_count >= 20)
     if not yaw_observable:
-        logger.info(f"Yaw direction is weakly constrained (cond_ratio={cond_ratio:.2e}); freezing yaw at nominal.")
+        logger.info(f"Yaw direction is weakly constrained or frozen (cond_ratio={cond_ratio:.2e}); freezing yaw at nominal.")
 
     # 3 pyramid levels (coarse to fine)
     levels = [
@@ -634,6 +639,7 @@ def run_rigid_baseline(
     voxel_size_m: float = 0.004,
     refine: Optional[bool] = None,
     known_axis: Optional[Tuple[float, float]] = None,
+    refine_yaw: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute complete Layer 1 rigid baseline reconstruction.
@@ -703,7 +709,7 @@ def run_rigid_baseline(
         floor_source = "background_plane"
     else:
         # Default level camera setup
-        rig_h = float(meta.get("rig_metadata", {}).get("cam_height_m", 0.95))
+        rig_h = float(meta.get("rig_metadata", {}).get("cam_height_m") or 0.95)
         T_cam_to_grav = np.array([
             [-1.0,  0.0, 0.0, 0.0],
             [ 0.0, -1.0, 0.0, rig_h],
@@ -788,48 +794,157 @@ def run_rigid_baseline(
         s.pcd_aligned = o3d.geometry.PointCloud(s.pcd_grav)
         s.pcd_aligned.transform(T_nom)
 
-    # 6. Bounded Refinement (if enabled)
+    # 6. Iterated Refinement with Observability & Convergence Gate (if enabled)
     refine_results = []
     if refine and len(stops_data) > 1:
-        logger.info("Running bounded 3-DOF refinement on aligned stops...")
+        logger.info(f"Running iterated refinement on aligned stops (refine_yaw={refine_yaw})...")
+        n_outer_passes = 5
+
+        cum_T_refine = {s.stop_index: np.eye(4, dtype=np.float64) for s in stops_data}
+        cum_yaw_deg = {s.stop_index: 0.0 for s in stops_data}
+        cum_trans_m = {s.stop_index: np.array([0.0, 0.0], dtype=np.float64) for s in stops_data}
+        yaw_updates_history = {s.stop_index: [] for s in stops_data}
+        res_initial = {}
+        res_final = {}
+        yaw_obs_map = {}
+        bound_exceeded_map = {s.stop_index: False for s in stops_data}
+
+        for pass_idx in range(n_outer_passes):
+            pass_updates = []
+            for s in stops_data:
+                s_i = s.stop_index
+                # Build target cloud from union of other stops (with poses from previous pass)
+                target_pcd = o3d.geometry.PointCloud()
+                for other in stops_data:
+                    if other.stop_index != s_i and len(other.pcd_aligned.points) > 0:
+                        target_pcd += other.pcd_aligned
+                target_pcd = target_pcd.voxel_down_sample(0.008)
+
+                rem_yaw_deg = max(0.0, 5.0 - abs(cum_yaw_deg[s_i])) if refine_yaw else 0.0
+                curr_trans_norm = float(np.linalg.norm(cum_trans_m[s_i]))
+                rem_trans_m = max(0.0, 0.03 - curr_trans_norm)
+
+                T_inc, dyaw_deg, (dx_mm, dz_mm), res_bef, res_aft, bound_flag, yaw_obs = constrained_icp_refine(
+                    source_pcd=s.pcd_aligned,
+                    target_pcd=target_pcd,
+                    axis_x=axis_x,
+                    axis_z=axis_z,
+                    max_yaw_deg=rem_yaw_deg,
+                    max_trans_m=rem_trans_m,
+                    allow_yaw=refine_yaw,
+                )
+
+                if pass_idx == 0:
+                    res_initial[s_i] = res_bef
+                    yaw_obs_map[s_i] = yaw_obs
+
+                res_final[s_i] = res_aft
+                yaw_updates_history[s_i].append(dyaw_deg)
+                if bound_flag:
+                    bound_exceeded_map[s_i] = True
+
+                pass_updates.append((s, T_inc, dyaw_deg, dx_mm, dz_mm))
+
+            # Apply incremental transforms to all stops after pass
+            for s, T_inc, dyaw_deg, dx_mm, dz_mm in pass_updates:
+                s_i = s.stop_index
+                s.pcd_aligned.transform(T_inc)
+                cum_T_refine[s_i] = T_inc @ cum_T_refine[s_i]
+                cum_yaw_deg[s_i] += dyaw_deg
+                cum_trans_m[s_i] += np.array([dx_mm * 0.001, dz_mm * 0.001], dtype=np.float64)
+
+            # Stopping criterion: stop early when max per-stop yaw update < 0.05 deg
+            max_yaw_update = max(abs(u[2]) for u in pass_updates)
+            if max_yaw_update < 0.05:
+                logger.info(f"Iterated refinement converged early at pass {pass_idx + 1} (max yaw update: {max_yaw_update:.4f} deg < 0.05 deg)")
+                break
+
+        # Convergence Gate Evaluation & Final Pose Assignment
         for s in stops_data:
-            # Build target cloud from union of other stops
-            target_pcd = o3d.geometry.PointCloud()
-            for other in stops_data:
-                if other.stop_index != s.stop_index and len(other.pcd_aligned.points) > 0:
-                    target_pcd += other.pcd_aligned
-            target_pcd = target_pcd.voxel_down_sample(0.008)
+            s_i = s.stop_index
+            obs = yaw_obs_map.get(s_i, False) if refine_yaw else False
+            r_init = res_initial.get(s_i, 1.0)
+            r_fin = res_final.get(s_i, 1.0)
+            cost_improvement = (r_init - r_fin) / max(1e-6, r_init)
 
-            T_ref, dyaw_deg, (dx_mm, dz_mm), res_bef, res_aft, bound_flag, yaw_obs = constrained_icp_refine(
-                source_pcd=s.pcd_aligned,
-                target_pcd=target_pcd,
-                axis_x=axis_x,
-                axis_z=axis_z,
-                max_yaw_deg=5.0,
-                max_trans_m=0.03,
-            )
+            # Check if yaw changed direction between passes
+            non_trivial_yaw_updates = [u for u in yaw_updates_history[s_i] if abs(u) >= 0.02]
+            direction_changed = False
+            for u1, u2 in zip(non_trivial_yaw_updates[:-1], non_trivial_yaw_updates[1:]):
+                if u1 * u2 < 0:
+                    direction_changed = True
+                    break
 
-            s.T_refined = T_ref
-            s.refine_yaw_deg = dyaw_deg
+            if not refine_yaw:
+                yaw_status = "frozen"
+                yaw_reliable = False
+                final_yaw_deg = 0.0
+                dx_m = float(cum_trans_m[s_i][0])
+                dz_m = float(cum_trans_m[s_i][1])
+                T_final = np.eye(4, dtype=np.float64)
+                T_final[0, 3] = dx_m
+                T_final[2, 3] = dz_m
+                s.pcd_aligned = o3d.geometry.PointCloud(s.pcd_grav)
+                s.pcd_aligned.transform(s.T_nom_align)
+                s.pcd_aligned.transform(T_final)
+                s.T_refined = T_final
+            elif not obs:
+                yaw_status = "unobservable"
+                yaw_reliable = False
+                final_yaw_deg = 0.0
+                dx_m = float(cum_trans_m[s_i][0])
+                dz_m = float(cum_trans_m[s_i][1])
+                T_final = np.eye(4, dtype=np.float64)
+                T_final[0, 3] = dx_m
+                T_final[2, 3] = dz_m
+                s.pcd_aligned = o3d.geometry.PointCloud(s.pcd_grav)
+                s.pcd_aligned.transform(s.T_nom_align)
+                s.pcd_aligned.transform(T_final)
+                s.T_refined = T_final
+            elif direction_changed or cost_improvement < 0.05:
+                # Failed convergence gate: yaw unreliable -> reset yaw to nominal, keep translation
+                yaw_status = "yaw unreliable"
+                yaw_reliable = False
+                final_yaw_deg = 0.0
+                dx_m = float(cum_trans_m[s_i][0])
+                dz_m = float(cum_trans_m[s_i][1])
+                T_final = np.eye(4, dtype=np.float64)
+                T_final[0, 3] = dx_m
+                T_final[2, 3] = dz_m
+                s.pcd_aligned = o3d.geometry.PointCloud(s.pcd_grav)
+                s.pcd_aligned.transform(s.T_nom_align)
+                s.pcd_aligned.transform(T_final)
+                s.T_refined = T_final
+            else:
+                yaw_status = "yaw-reliable"
+                yaw_reliable = True
+                final_yaw_deg = cum_yaw_deg[s_i]
+                dx_m = float(cum_trans_m[s_i][0])
+                dz_m = float(cum_trans_m[s_i][1])
+                s.T_refined = cum_T_refine[s_i]
+
+            dx_mm = dx_m * 1000.0
+            dz_mm = dz_m * 1000.0
+            s.refine_yaw_deg = final_yaw_deg
             s.refine_trans_mm = (dx_mm, dz_mm)
-            s.residual_before_mm = res_bef
-            s.residual_after_mm = res_aft
-            s.bound_exceeded = bound_flag
-            s.yaw_observable = yaw_obs
-
-            # Apply refinement
-            s.pcd_aligned.transform(T_ref)
+            s.residual_before_mm = r_init
+            s.residual_after_mm = r_fin
+            s.bound_exceeded = bound_exceeded_map[s_i]
+            s.yaw_observable = obs
 
             refine_results.append({
                 "stop_index": s.stop_index,
                 "nominal_yaw_deg": s.nominal_yaw_deg,
-                "yaw_correction_deg": round(dyaw_deg, 3),
+                "yaw_correction_deg": round(final_yaw_deg, 3),
                 "trans_correction_mm": [round(dx_mm, 2), round(dz_mm, 2)],
-                "residual_before_mm": round(res_bef, 2),
-                "residual_after_mm": round(res_aft, 2),
-                "bound_exceeded": bound_flag,
-                "yaw_observable": yaw_obs,
-                "yaw_status": "observable" if yaw_obs else "unobservable",
+                "residual_before_mm": round(r_init, 2),
+                "residual_after_mm": round(r_fin, 2),
+                "bound_exceeded": bound_exceeded_map[s_i],
+                "yaw_observable": obs,
+                "yaw_reliable": yaw_reliable,
+                "yaw_status": yaw_status,
+                "cost_improvement_pct": round(cost_improvement * 100.0, 1),
+                "yaw_updates_history": [round(u, 3) for u in yaw_updates_history[s_i]],
             })
     else:
         for s in stops_data:
@@ -842,6 +957,7 @@ def run_rigid_baseline(
                 "residual_after_mm": 0.0,
                 "bound_exceeded": False,
                 "yaw_observable": True,
+                "yaw_reliable": False,
                 "yaw_status": "unrefined",
             })
 
@@ -953,7 +1069,7 @@ def print_rigid_summary(report: Dict[str, Any]) -> None:
     print(f"Rotation Axis:  X={axis.get('x0_m', 0.0):.4f} m, Z={axis.get('z0_m', 0.0):.4f} m (spread: {axis.get('spread_mm', 0.0):.2f} mm)")
     if ref:
         print("-" * 78)
-        print(f"{'Stop':<5} | {'Nominal':<8} | {'Corrected':<10} | {'Status':<13} | {'Trans (dx, dz)':<18} | {'Residuals'}")
+        print(f"{'Stop':<5} | {'Nominal':<8} | {'Corrected':<10} | {'Status':<16} | {'Trans (dx, dz)':<18} | {'Residuals'}")
         print("-" * 78)
         for r in ref:
             s_idx = r.get("stop_index", 0)
@@ -963,7 +1079,7 @@ def print_rigid_summary(report: Dict[str, Any]) -> None:
             tr = r.get("trans_correction_mm", [0.0, 0.0])
             r_bef = r.get("residual_before_mm", 0.0)
             r_aft = r.get("residual_after_mm", 0.0)
-            print(f"{s_idx:<5} | {nom:>6.1f} deg | {dyaw:>+7.2f} deg | {status:<13} | [{tr[0]:>5.1f}, {tr[1]:>5.1f}] mm | {r_bef:.1f} -> {r_aft:.1f} mm")
+            print(f"{s_idx:<5} | {nom:>6.1f} deg | {dyaw:>+7.2f} deg | {status:<16} | [{tr[0]:>5.1f}, {tr[1]:>5.1f}] mm | {r_bef:.1f} -> {r_aft:.1f} mm")
 
     print("-" * 78)
     print("COMPONENT & MESH METRICS (BEFORE & AFTER CLEANUP):")
